@@ -1,0 +1,6 @@
+interface:
+  display_name: "HC-NotebookLM 火山TTS幻灯片"
+  short_description: "从话题生成幻灯片，并用火山双向 TTS 生成音频"
+  default_prompt: "Use $hc-podcast-fix-voice-short to generate source-grounded Chinese slide PDFs, watermark-free slide images, and local dual-host audio through the Volcengine/Doubao bidirectional TTS API."
+policy:
+  allow_implicit_invocation: true
