@@ -28,7 +28,7 @@ The official page includes a downloadable protocol helper zip named `TTS Websock
 1. Connect to `wss://openspeech.bytedance.com/api/v3/tts/bidirection`.
 2. Send `StartConnection` event `1`.
 3. Wait for `ConnectionStarted` event `50`.
-4. Send `StartSession` event `100` with a session id.
+4. Send `StartSession` event `100` with a session id and the current turn's `speaker`.
 5. Wait for `SessionStarted` event `150`.
 6. Send one `TaskRequest` event `200` per dialogue turn.
 7. Collect `TTSResponse` event `352` audio chunks until `TTSSentenceEnd` event `351`.
@@ -54,7 +54,7 @@ The official docs also mention older-console authentication. Prefer the `X-Api-K
 
 For medical/science content, synthesize audited dialogue from `audio/volcengine_nlp_texts.json`. Do not ask this TTS endpoint to create podcast dialogue.
 
-Each turn should be sent as a `TaskRequest` with the selected `speaker`, `text`, and `audio_params`:
+Each turn should be synthesized in its own short session. Put the selected `speaker` in both `StartSession` and `TaskRequest`; otherwise the API may keep using the voice chosen when the session started. Each `TaskRequest` should include the selected `speaker`, `text`, and `audio_params`:
 
 ```json
 {

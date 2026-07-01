@@ -224,13 +224,13 @@ def build_tts_payload(turn: dict[str, str], args: argparse.Namespace, request_id
     }
 
 
-def build_start_session_payload(args: argparse.Namespace) -> dict:
+def build_start_session_payload(args: argparse.Namespace, speaker: str) -> dict:
     return {
         "event": int(EventType.StartSession),
         "namespace": "BidirectionalTTS",
         "user": {"uid": args.uid},
         "req_params": {
-            "speaker": args.voice_1,
+            "speaker": speaker,
             "audio_params": {
                 "format": args.format,
                 "sample_rate": args.sample_rate,
@@ -240,6 +240,98 @@ def build_start_session_payload(args: argparse.Namespace) -> dict:
             },
         },
     }
+
+
+async def synthesize_turn(websockets, args: argparse.Namespace, headers: dict[str, str], turn: dict[str, str], req_id: str, turn_index: int, log_event) -> tuple[list[bytes], dict[str, str]]:
+    session_id = str(uuid.uuid4())
+    audio_chunks: list[bytes] = []
+    response_headers: dict[str, str] = {}
+
+    async with websockets.connect(args.endpoint, additional_headers=headers, open_timeout=args.timeout) as ws:
+        response = getattr(ws, "response", None)
+        response_headers = dict(getattr(response, "headers", {}) or {})
+        log_event(
+            {
+                "event": "ConnectionOpened",
+                "turn": turn_index,
+                "speaker": turn["speaker"],
+                "response_headers": response_headers,
+            }
+        )
+
+        await ws.send(make_event_message(EventType.StartConnection).marshal())
+        await wait_for_event(ws, EventType.ConnectionStarted)
+
+        start_payload = json.dumps(build_start_session_payload(args, turn["speaker"]), ensure_ascii=False).encode("utf-8")
+        log_event({"event": "StartSession", "turn": turn_index, "speaker": turn["speaker"]})
+        await ws.send(make_event_message(EventType.StartSession, session_id=session_id, payload=start_payload).marshal())
+        await wait_for_event(ws, EventType.SessionStarted)
+
+        payload = build_tts_payload(turn, args, req_id, turn_index)
+        log_event({"event": "TaskRequest", "turn": turn_index, "speaker": turn["speaker"], "text": turn["text"]})
+        await ws.send(
+            make_event_message(
+                EventType.TaskRequest,
+                session_id=session_id,
+                payload=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            ).marshal()
+        )
+
+        turn_had_audio = False
+        session_finished = False
+        while True:
+            try:
+                msg = await asyncio.wait_for(receive_message(ws), timeout=args.turn_idle_timeout)
+            except asyncio.TimeoutError:
+                if turn_had_audio:
+                    log_event({"event": "TurnIdleTimeout", "turn": turn_index, "seconds": args.turn_idle_timeout})
+                    break
+                raise RuntimeError(f"No audio returned for turn {turn_index} before idle timeout")
+            if msg.type == MsgType.Error:
+                log_event({"type": "error", "turn": turn_index, "error_code": msg.error_code, "payload": msg.payload_text()})
+                raise RuntimeError(f"Server error {msg.error_code}: {msg.payload_text()}")
+            event_name = msg.event.name if isinstance(msg.event, EventType) else str(msg.event)
+            if msg.type == MsgType.AudioOnlyServer and msg.event == EventType.TTSResponse:
+                turn_had_audio = True
+                audio_chunks.append(msg.payload)
+                log_event({"event": event_name, "turn": turn_index, "speaker": turn["speaker"], "audio_bytes": len(msg.payload)})
+                continue
+            if msg.type == MsgType.FullServerResponse:
+                payload_text = msg.payload_text()
+                try:
+                    event_payload = json.loads(payload_text) if payload_text else {}
+                except json.JSONDecodeError:
+                    event_payload = {"raw": payload_text}
+                log_event({"event": event_name, "turn": turn_index, "speaker": turn["speaker"], "payload": event_payload})
+                if msg.event == EventType.SessionFailed:
+                    raise RuntimeError(f"Session failed: {event_payload}")
+                if msg.event == EventType.TTSSentenceEnd:
+                    break
+                if msg.event == EventType.SessionFinished:
+                    session_finished = True
+                    break
+
+        if not session_finished:
+            await ws.send(make_event_message(EventType.FinishSession, session_id=session_id).marshal())
+            while True:
+                msg = await receive_message(ws)
+                if msg.type == MsgType.Error:
+                    log_event({"type": "error", "turn": turn_index, "error_code": msg.error_code, "payload": msg.payload_text()})
+                    raise RuntimeError(f"Server error {msg.error_code}: {msg.payload_text()}")
+                event_name = msg.event.name if isinstance(msg.event, EventType) else str(msg.event)
+                payload_text = msg.payload_text()
+                try:
+                    event_payload = json.loads(payload_text) if payload_text else {}
+                except json.JSONDecodeError:
+                    event_payload = {"raw": payload_text}
+                log_event({"event": event_name, "turn": turn_index, "speaker": turn["speaker"], "payload": event_payload})
+                if msg.event == EventType.SessionFinished:
+                    break
+
+        await ws.send(make_event_message(EventType.FinishConnection).marshal())
+        await wait_for_event(ws, EventType.ConnectionFinished)
+
+    return audio_chunks, response_headers
 
 
 async def generate(args: argparse.Namespace) -> None:
@@ -258,97 +350,30 @@ async def generate(args: argparse.Namespace) -> None:
 
     turns = load_turns(args.nlp_texts)
     req_id = str(uuid.uuid4())
-    session_id = str(uuid.uuid4())
-    headers = {
+    base_headers = {
         "X-Api-Key": api_key,
         "X-Api-Resource-Id": resource_id,
-        "X-Api-Connect-Id": req_id,
     }
     if args.return_usage:
-        headers["X-Control-Require-Usage-Tokens-Return"] = "*"
+        base_headers["X-Control-Require-Usage-Tokens-Return"] = "*"
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     log_path = args.out.with_suffix(args.out.suffix + ".responses.jsonl")
     text_path = args.out.with_suffix(args.out.suffix + ".texts.json")
     audio_chunks: list[bytes] = []
-    response_headers: dict[str, str] = {}
+    response_headers_by_turn: list[dict[str, str]] = []
 
-    async with websockets.connect(args.endpoint, additional_headers=headers, open_timeout=args.timeout) as ws:
-        response_headers = dict(getattr(ws, "response").headers)
-        with log_path.open("w", encoding="utf-8") as log:
-            def log_event(obj: dict) -> None:
-                log.write(json.dumps(obj, ensure_ascii=False) + "\n")
-                log.flush()
+    with log_path.open("w", encoding="utf-8") as log:
+        def log_event(obj: dict) -> None:
+            log.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            log.flush()
 
-            log_event({"response_headers": response_headers})
-            await ws.send(make_event_message(EventType.StartConnection).marshal())
-            await wait_for_event(ws, EventType.ConnectionStarted)
-
-            start_payload = json.dumps(build_start_session_payload(args), ensure_ascii=False).encode("utf-8")
-            await ws.send(make_event_message(EventType.StartSession, session_id=session_id, payload=start_payload).marshal())
-            await wait_for_event(ws, EventType.SessionStarted)
-
-            for turn_index, turn in enumerate(turns, 1):
-                payload = build_tts_payload(turn, args, req_id, turn_index)
-                log_event({"event": "TaskRequest", "turn": turn_index, "speaker": turn["speaker"], "text": turn["text"]})
-                await ws.send(
-                    make_event_message(
-                        EventType.TaskRequest,
-                        session_id=session_id,
-                        payload=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    ).marshal()
-                )
-
-                turn_had_audio = False
-                while True:
-                    try:
-                        msg = await asyncio.wait_for(receive_message(ws), timeout=args.turn_idle_timeout)
-                    except asyncio.TimeoutError:
-                        if turn_had_audio:
-                            log_event({"event": "TurnIdleTimeout", "turn": turn_index, "seconds": args.turn_idle_timeout})
-                            break
-                        raise RuntimeError(f"No audio returned for turn {turn_index} before idle timeout")
-                    if msg.type == MsgType.Error:
-                        log_event({"type": "error", "error_code": msg.error_code, "payload": msg.payload_text()})
-                        raise RuntimeError(f"Server error {msg.error_code}: {msg.payload_text()}")
-                    event_name = msg.event.name if isinstance(msg.event, EventType) else str(msg.event)
-                    if msg.type == MsgType.AudioOnlyServer and msg.event == EventType.TTSResponse:
-                        turn_had_audio = True
-                        audio_chunks.append(msg.payload)
-                        log_event({"event": event_name, "turn": turn_index, "audio_bytes": len(msg.payload)})
-                        continue
-                    if msg.type == MsgType.FullServerResponse:
-                        payload_text = msg.payload_text()
-                        try:
-                            event_payload = json.loads(payload_text) if payload_text else {}
-                        except json.JSONDecodeError:
-                            event_payload = {"raw": payload_text}
-                        log_event({"event": event_name, "turn": turn_index, "payload": event_payload})
-                        if msg.event == EventType.SessionFailed:
-                            raise RuntimeError(f"Session failed: {event_payload}")
-                        if msg.event == EventType.TTSSentenceEnd:
-                            break
-                        if msg.event == EventType.SessionFinished:
-                            break
-
-            await ws.send(make_event_message(EventType.FinishSession, session_id=session_id).marshal())
-            while True:
-                msg = await receive_message(ws)
-                if msg.type == MsgType.Error:
-                    log_event({"type": "error", "error_code": msg.error_code, "payload": msg.payload_text()})
-                    raise RuntimeError(f"Server error {msg.error_code}: {msg.payload_text()}")
-                event_name = msg.event.name if isinstance(msg.event, EventType) else str(msg.event)
-                payload_text = msg.payload_text()
-                try:
-                    event_payload = json.loads(payload_text) if payload_text else {}
-                except json.JSONDecodeError:
-                    event_payload = {"raw": payload_text}
-                log_event({"event": event_name, "payload": event_payload})
-                if msg.event == EventType.SessionFinished:
-                    break
-
-            await ws.send(make_event_message(EventType.FinishConnection).marshal())
-            await wait_for_event(ws, EventType.ConnectionFinished)
+        for turn_index, turn in enumerate(turns, 1):
+            headers = dict(base_headers)
+            headers["X-Api-Connect-Id"] = f"{req_id}-{turn_index:03d}"
+            chunks, response_headers = await synthesize_turn(websockets, args, headers, turn, req_id, turn_index, log_event)
+            audio_chunks.extend(chunks)
+            response_headers_by_turn.append(response_headers)
 
     if not audio_chunks:
         raise SystemExit(f"No audio bytes returned. Inspect response log: {log_path}")
@@ -357,8 +382,9 @@ async def generate(args: argparse.Namespace) -> None:
     print(args.out)
     print(log_path)
     print(text_path)
-    if response_headers.get("X-Tt-Logid"):
-        print(f"X-Tt-Logid: {response_headers['X-Tt-Logid']}")
+    logids = [headers.get("X-Tt-Logid") for headers in response_headers_by_turn if headers.get("X-Tt-Logid")]
+    if logids:
+        print(f"X-Tt-Logid: {','.join(logids)}")
 
 
 def main() -> None:

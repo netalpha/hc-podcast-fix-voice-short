@@ -271,7 +271,7 @@ uv run --with websockets python "<skill_dir>/scripts/generate_volcengine_bidirec
   --out "<output_dir>/audio/podcast.mp3"
 ```
 
-This helper sends one `TaskRequest` per audited dialogue turn. It does not use the older Volcengine podcast generation API.
+This helper opens one short TTS session per audited dialogue turn, using that turn's `speaker` in both `StartSession` and `TaskRequest`. This avoids the session default voice locking the whole audio to the first/male voice. It does not use the older Volcengine podcast generation API.
 
 After every audio attempt, explicitly check whether audio was actually returned:
 
